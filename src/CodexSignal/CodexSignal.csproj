@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets/CodexSignal.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <Product>CodexSignal</Product>
+    <Description>A Windows desktop companion for Codex session usage.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
+    <Using Remove="System.Drawing" />
+    <Using Remove="System.Windows.Forms" />
+    <EmbeddedResource Include="Assets/CodexSignal.ico" LogicalName="CodexSignal.AppIcon.ico" />
+    <EmbeddedResource Include="Localization/*.json" WithCulture="false" LogicalName="CodexSignal.Localization.%(Filename).json" />
+    <None Update="Telemetry/THIRD-PARTY-NOTICE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

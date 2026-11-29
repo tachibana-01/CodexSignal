@@ -1,0 +1,55 @@
+<UserControl x:Class="CodexSignal.Windows.ScopePicker" x:ClassModifier="internal"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:loc="clr-namespace:CodexSignal.Localization"
+    Focusable="False" IsTabStop="False">
+    <UserControl.Resources>
+        <Style TargetType="RadioButton">
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="IsTabStop" Value="False"/>
+            <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI, Global User Interface"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Foreground" Value="{DynamicResource ScopeSecondary}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="ContentTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding}" TextWrapping="Wrap" TextAlignment="Center"/>
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Surface" Background="Transparent" CornerRadius="5" MinHeight="26">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource ScopeText}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource ScopeSurface}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource ScopeAccent}"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+    <Border Background="{DynamicResource ScopeTrack}" CornerRadius="7" Padding="3" Margin="12,3,12,10">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition/><ColumnDefinition/><ColumnDefinition Width="7"/>
+                <ColumnDefinition/><ColumnDefinition/>
+            </Grid.ColumnDefinitions>
+            <RadioButton x:Name="Session" Content="{loc:Text Detail.TabSession}"/>
+            <RadioButton x:Name="Turn" Content="{loc:Text Detail.TabTurn}" Grid.Column="1"/>
+            <Border Grid.Column="2" Width="1" Margin="0,5" Background="{DynamicResource ScopeDivider}"/>
+            <RadioButton x:Name="Request" Content="{loc:Text Detail.TabRequest}" Grid.Column="3"/>
+            <RadioButton x:Name="Timing" Content="{loc:Text Detail.TabTiming}" Grid.Column="4"/>
+        </Grid>
+    </Border>
+</UserControl>
