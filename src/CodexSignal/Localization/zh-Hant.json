@@ -94,7 +94,7 @@
   "Settings.SourceAuto": "跟隨目前對話",
   "Settings.SourcePinned": "固定對話",
   "Settings.StartFromExe": "請按兩下 CodexSignal.exe 啟動程式，再啟用此選項。",
-  "Settings.StartHint": "ChatGPT Desktop 完全關閉後，CodexSignal 也會結束。你仍可按兩下 CodexSignal 手動啟動。",
+  "Settings.StartHint": "關閉最後一個 ChatGPT Desktop 視窗時，CodexSignal 會暫停，視窗恢復後繼續執行。按兩下 CodexSignal 可開啟設定。",
   "Settings.StartWithHost": "隨 ChatGPT Desktop 啟動",
   "Settings.StartupChanged": "其他程式已變更先前的啟動項目。",
   "Settings.StartupRollback": "無法儲存設定，也無法完整還原原有的啟動項目。",

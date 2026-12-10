@@ -89,8 +89,10 @@ internal sealed class SignalLoop : IDisposable
     public void Dispose()
     {
         _disposed = true;
+        Volatile.Write(ref _observed, null);
         _windows.InvalidateSearch();
         _timer.Stop();
+        _timer.Tick -= OnTick;
         _overlay.Dispose();
         _worker.Dispose();
     }

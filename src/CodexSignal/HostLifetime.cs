@@ -1,120 +1,104 @@
+using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using CodexSignal.Windows;
 
 namespace CodexSignal;
 
-// Owned by the UI dispatcher. The Windows wait observes the exact process object
-// that passed identity checks, including while all its windows are minimized.
+// Owned by the UI dispatcher. Window events are scoped to the verified host process.
 internal sealed class HostLifetime : IDisposable
 {
+    private const uint ObjectDestroy = 0x8001, ObjectHide = 0x8003;
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
     private readonly Func<DesktopHost?> _find;
-    private readonly Action<bool> _monitor;
-    private readonly Action _exitIfReady;
-    private readonly DispatcherTimer _restartGrace;
+    private readonly Action _exit;
+    private readonly Func<int, bool> _hasOpenWindow;
+    private readonly WinEventProc _onWindowEvent;
     private DesktopHost? _host;
     private RegisteredWaitHandle? _wait;
-    private bool _initialized, _disposed;
+    private nint _windowEvents;
+    private bool _windowOpen, _windowCheckQueued, _exitRequested, _disposed;
 
-    internal bool Enabled { get; private set; }
-    internal bool ExitDue { get; private set; }
+    internal bool IsAttached => _host is not null;
+    internal event Action<bool>? WindowChanged;
 
-    internal HostLifetime(Func<DesktopHost?> find, Action<bool> monitor, Action exitIfReady, TimeSpan? grace = null)
+    internal HostLifetime(Func<DesktopHost?> find, Action exit, Func<int, bool>? hasOpenWindow = null)
     {
         _find = find;
-        _monitor = monitor;
-        _exitIfReady = exitIfReady;
-        _restartGrace = new DispatcherTimer { Interval = grace ?? TimeSpan.FromSeconds(3) };
-        _restartGrace.Tick += FinishHostExit;
+        _exit = exit;
+        _hasOpenWindow = hasOpenWindow ?? DesktopHost.HasOpenWindow;
+        _onWindowEvent = WindowEvent;
     }
 
-    internal void Configure(bool enabled, DesktopHost? launched = null)
+    internal bool TryAttach(DesktopHost? host = null)
     {
-        if (_initialized && Enabled == enabled && launched is null) return;
-        _initialized = true;
-        Enabled = enabled;
-        ExitDue = false;
-        _restartGrace.Stop();
-        if (enabled)
+        if (_disposed || _exitRequested || _host is not null)
         {
-            var host = launched ?? _find();
-            if (host is not null) Attach(host);
-            else
-            {
-                _monitor(false);
-                ExitDue = true; // Manual launch opens settings and leaves when the user closes them.
-            }
+            bool sameHost = !_disposed && !_exitRequested && _host is { HasExited: false } current &&
+                (host is null || host.Id == current.Id);
+            host?.Dispose();
+            return sameHost;
         }
-        else
-        {
-            launched?.Dispose();
-            ReleaseHost();
-            _monitor(true);
-        }
-    }
-
-    internal void Attach(DesktopHost host)
-    {
-        if (!Enabled || _disposed || _host is { HasExited: false })
-        {
-            host.Dispose();
-            return;
-        }
+        host ??= _find();
+        if (host is null) return false;
         if (host.HasExited)
         {
             host.Dispose();
-            if (_host is null && !ExitDue) { _monitor(false); _restartGrace.Start(); }
-            return;
+            return false;
         }
-        // A new activation can reach the dispatcher before the old handle's wait callback.
-        if (_host is not null) _monitor(false);
-        ReleaseHost();
-        _restartGrace.Stop();
-        ExitDue = false;
         _host = host;
+        _windowEvents = SetWinEventHook(ObjectDestroy, ObjectHide, 0, _onWindowEvent, (uint)host.Id, 0, 0);
         _wait = ThreadPool.RegisterWaitForSingleObject(host.Exited, (_, _) =>
         {
-            if (!_dispatcher.HasShutdownStarted) _dispatcher.BeginInvoke(() => HostExited(host));
+            if (!_dispatcher.HasShutdownStarted)
+                _dispatcher.BeginInvoke(DispatcherPriority.Send, RequestExit);
         }, null, Timeout.Infinite, executeOnlyOnce: true);
-        _monitor(true);
+        // When WinEvents are unavailable, retain the process-bound behavior.
+        SetWindowOpen(_windowEvents == 0 || _hasOpenWindow(host.Id));
+        return true;
     }
 
-    private void HostExited(DesktopHost ended)
+    private void WindowEvent(nint hook, uint kind, nint window, int objectId, int childId, uint thread, uint time)
     {
-        if (_disposed || _host != ended) return;
-        ReleaseHost();
-        _monitor(false);
-        _restartGrace.Start();
-    }
-
-    private void FinishHostExit(object? sender, EventArgs args)
-    {
-        _restartGrace.Stop();
-        if (_disposed || !Enabled || _host is not null) return;
-        var replacement = _find();
-        if (replacement is not null && !replacement.HasExited)
+        if (window == 0 || objectId != 0 || childId != 0 || _windowCheckQueued || _exitRequested || _disposed) return;
+        _windowCheckQueued = true;
+        // Let queued window notifications settle before taking a fresh snapshot of the host.
+        _dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
         {
-            Attach(replacement);
-            return;
-        }
-        replacement?.Dispose();
-        ExitDue = true;
-        _exitIfReady();
+            _windowCheckQueued = false;
+            if (_disposed || _exitRequested || _host is null) return;
+            SetWindowOpen(_hasOpenWindow(_host.Id));
+        });
     }
 
-    private void ReleaseHost()
+    private void SetWindowOpen(bool open)
     {
-        _wait?.Unregister(null);
-        _wait = null;
-        _host?.Dispose();
-        _host = null;
+        if (_windowOpen == open) return;
+        _windowOpen = open;
+        WindowChanged?.Invoke(open);
+    }
+
+    private void RequestExit()
+    {
+        if (_disposed || _exitRequested) return;
+        _exitRequested = true;
+        _exit();
     }
 
     public void Dispose()
     {
+        if (_disposed) return;
         _disposed = true;
-        _restartGrace.Stop();
-        _restartGrace.Tick -= FinishHostExit;
-        ReleaseHost();
+        if (_windowEvents != 0) UnhookWinEvent(_windowEvents);
+        _wait?.Unregister(null);
+        _host?.Dispose();
     }
+
+    private delegate void WinEventProc(nint hook, uint kind, nint window, int objectId, int childId, uint thread, uint time);
+
+    [DllImport("user32.dll")]
+    private static extern nint SetWinEventHook(uint first, uint last, nint module, WinEventProc callback,
+        uint process, uint thread, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(nint hook);
 }

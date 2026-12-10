@@ -2,15 +2,21 @@
 
 CodexSignal is a Windows companion for Codex Desktop. It adds a compact status bar to the Work composer so you can see input and output tokens, cache hit rate, and remaining context while you work. The app reads Codex's local records and supports active and historical chats.
 
+## Download
+
+On Windows x64, download the ZIP, select **Extract All**, and double-click CodexSignal.exe in the extracted folder. Keep the files together. The .NET runtime is included. [Latest release](https://github.com/tachibana-01/CodexSignal/releases/latest)
+
 ## Use CodexSignal
 
-1. Open a Work chat in Codex Desktop and launch the locally built CodexSignal executable. The status bar appears between the permission and model controls when CodexSignal identifies the composer.
+1. Open a Work chat in Codex Desktop and launch CodexSignal. The status bar appears between the permission and model controls when CodexSignal identifies the composer.
 2. Click the bar to see session totals, usage for the current turn, the most recent verified model request, and recorded timing for turns and tools.
 3. Right-click the bar while Codex is in the foreground to switch between session totals and current-turn usage. Click the CodexSignal icon in the Windows notification area to change the displayed metrics, theme, tooltips, or language.
 
 CodexSignal follows the active chat by default. To pin a local chat, copy its link in Codex with **Ctrl+Alt+L** and paste it into **Pin a chat** in CodexSignal settings. Select **Follow active chat** and save to resume following. A dash means CodexSignal is waiting for a verified reading. [Codex Desktop commands](https://learn.chatgpt.com/docs/app/commands#deep-links)
 
-In settings you can enable **Start with ChatGPT Desktop**. Launch CodexSignal from its executable before turning this on. If you move the built app, launch it once from the new location to update the startup path.
+In settings you can enable **Start with ChatGPT Desktop**. Launch CodexSignal from its executable before turning this on. If you move the app, launch it once from the new location to update the startup path.
+
+When the last ChatGPT Desktop window closes or hides to the tray, CodexSignal hides its status bar and tray icon and pauses collection. It resumes when a host window reopens and exits when the host process ends. A minimized window still counts as open.
 
 The interface is available in English, 简体中文, 繁體中文, and 日本語. By default, it follows the Windows display language when supported and uses English otherwise.
 

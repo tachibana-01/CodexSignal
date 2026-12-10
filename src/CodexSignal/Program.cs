@@ -19,7 +19,7 @@ internal static class Program
         if (args.Length == 1 && args[0] is "--help" or "-h")
         {
             L.Apply(store.ReadLanguage());
-            ShowNotice("CodexSignal 1.0", L.Get("App.Help") + "\n\n" +
+            ShowNotice("CodexSignal 1.0.1", L.Get("App.Help") + "\n\n" +
                 "CodexSignal [--diagnose] [--pin codex://threads/<uuid>]", Forms.TaskDialogIcon.None);
             return 0;
         }
@@ -27,9 +27,18 @@ internal static class Program
         bool diagnose = false;
         string? link = null;
         int? activationPid = null;
-        if (args is ["--follow-host", var number] &&
-            int.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out int pid) && pid > 0)
+        long? activationRecord = null;
+        if (args.Length is 2 or 3 && args[0] == "--follow-host" &&
+            int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int pid) && pid > 0)
+        {
             activationPid = pid;
+            if (args.Length == 3)
+            {
+                if (!long.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out long record) || record <= 0)
+                    return 2;
+                activationRecord = record;
+            }
+        }
         else
         {
             for (int i = 0; i < args.Length; i++)
@@ -42,12 +51,15 @@ internal static class Program
         }
 
         if (activationPid.HasValue && !store.Load(forHostActivation: true).StartWithHost) return 0;
-        using var verified = activationPid is int candidate ? DesktopHost.TryOpen(candidate) : null;
+        using var verified = activationPid is int candidate
+            ? activationRecord is long recordId ? DesktopHost.OpenActivation(candidate, recordId) : DesktopHost.TryOpen(candidate)
+            : null;
         if (activationPid.HasValue && verified is null) return 0;
         using var instance = new Mutex(false, @"Local\CodexSignal-Phase1");
         if (!Acquire(instance, 0))
         {
-            if (verified is null) return 3;
+            if (verified is null)
+                return args.Length == 0 && HostActivationWindow.TryOpenSettings() ? 0 : 3;
             var deadline = Stopwatch.StartNew();
             do
             {
@@ -76,56 +88,69 @@ internal static class Program
             using var diagnostics = new RunDiagnostics(diagnose);
             SignalLoop? signal = null;
             SettingsWindow? settings = null;
-            HostLifetime? lifetime = null;
-            using var ownedLifetime = lifetime = new HostLifetime(DesktopHost.FindRunning, SetMonitoring, ExitIfSettingsClosed);
+            AppTray? tray = null;
             bool quitting = false;
+            using var lifetime = new HostLifetime(DesktopHost.FindOpen, Quit);
+            lifetime.WindowChanged += SetHostOpen;
             using var activation = new HostActivationWindow(hostPid =>
             {
                 if (quitting || app.Dispatcher.HasShutdownStarted) return false;
-                if (lifetime.Enabled && DesktopHost.TryOpen(hostPid) is { } host)
-                    lifetime.Attach(host);
+                if (!preferences.StartWithHost) return true;
+                return DesktopHost.TryOpen(hostPid) is { } host && lifetime.TryAttach(host);
+            }, openSettings: () =>
+            {
+                if (quitting || signal is not null || app.Dispatcher.HasShutdownStarted) return false;
+                app.Dispatcher.BeginInvoke(OpenSettings);
                 return true;
             });
-            using var tray = new AppTray(diagnostics, OpenSettings, ToggleOverlay, () => preferences.Enabled,
-                () => signal?.Relocate(), Quit);
-            if (registrationProblem) tray.ShowStartupProblem();
-            diagnostics.Write($"application=start version=1.0.0 launch={(verified is null ? "manual" : "host")}");
+            diagnostics.Write($"application=start version=1.0.1 launch={(verified is null ? "manual" : "host")}");
             try
             {
-                lifetime.Configure(preferences.StartWithHost && !registrationProblem, verified);
-                if (verified is null && lifetime.ExitDue) OpenSettings();
+                if (!lifetime.TryAttach(verified))
+                {
+                    if (verified is not null) return 0;
+                    ShowTray();
+                    OpenSettings();
+                }
                 return app.Run();
             }
             finally
             {
                 signal?.Dispose();
+                tray?.Dispose();
                 diagnostics.Write("application=exit");
             }
 
-            void SetMonitoring(bool active)
+            void SetHostOpen(bool open)
             {
-                if (active && signal is null)
+                if (!open)
                 {
-                    signal = new SignalLoop(home, RuntimePreferences(), diagnostics);
-                    signal.ScopeRequested += scope =>
-                    {
-                        Save(preferences with { Scope = scope }, keepLaunchLink: true);
-                        settings?.SyncScope(scope);
-                    };
-                    signal.Start();
-                    diagnostics.Write("monitor=active");
-                }
-                else if (!active && signal is not null)
-                {
-                    signal.Dispose();
+                    tray?.Dispose();
+                    tray = null;
+                    signal?.Dispose();
                     signal = null;
-                    diagnostics.Write("monitor=stopped");
+                    settings?.Close();
+                    diagnostics.Write("monitor=suspended");
+                    return;
                 }
+                ShowTray();
+                signal = new SignalLoop(home, RuntimePreferences(), diagnostics);
+                signal.ScopeRequested += scope =>
+                {
+                    Save(preferences with { Scope = scope }, keepLaunchLink: true);
+                    settings?.SyncScope(scope);
+                };
+                signal.Start();
+                diagnostics.Write("monitor=active");
             }
 
-            void ExitIfSettingsClosed()
+            void ShowTray()
             {
-                if (settings is null) Quit();
+                if (tray is not null) return;
+                tray = new AppTray(diagnostics, OpenSettings, ToggleOverlay, () => preferences.Enabled,
+                    () => signal?.Relocate(), Quit);
+                if (registrationProblem) tray.ShowStartupProblem();
+                registrationProblem = false;
             }
 
             void Quit()
@@ -146,7 +171,8 @@ internal static class Program
                 settings.Closed += (_, _) =>
                 {
                     settings = null;
-                    if (lifetime.ExitDue) Quit();
+                    // Desktop may have opened while this offline settings window was in use.
+                    if (!quitting && !lifetime.IsAttached && !lifetime.TryAttach()) Quit();
                 };
                 settings.Show();
                 settings.Activate();
@@ -159,11 +185,8 @@ internal static class Program
                 store.Save(updated);
                 if (preferences.Language != updated.Language) L.Apply(updated.Language);
                 preferences = updated;
-                if (registrationProblem)
-                    registrationProblem = preferences.StartWithHost && !store.Load(forHostActivation: true).StartWithHost;
                 if (!keepLaunchLink) link = null;
                 signal?.ApplySettings(RuntimePreferences());
-                lifetime?.Configure(preferences.StartWithHost && !registrationProblem);
             }
 
             void ToggleOverlay()

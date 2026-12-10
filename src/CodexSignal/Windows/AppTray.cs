@@ -34,7 +34,7 @@ internal sealed class AppTray : IDisposable
         _icon = new Forms.NotifyIcon
         {
             Icon = _appIcon,
-            Text = "CodexSignal 1.0",
+            Text = "CodexSignal",
             ContextMenuStrip = _menu,
             Visible = true
         };

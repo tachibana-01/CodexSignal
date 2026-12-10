@@ -14,7 +14,7 @@ internal sealed class StartupRegistrationException(string message, Exception? ca
 
 internal sealed class HostStartupRegistration
 {
-    internal const string Arguments = "--follow-host $(HostPid)";
+    internal const string Arguments = "--follow-host $(HostPid) $(LaunchRecord)";
 
     private const string Marker = "CodexSignal.HostStartup";
     internal static readonly XNamespace Schema = "http://schemas.microsoft.com/windows/2004/02/mit/task";
@@ -45,7 +45,7 @@ internal sealed class HostStartupRegistration
         return Path.GetFullPath(exe);
     }
 
-    internal sealed record Entry(string Xml, bool Owned, bool Enabled, string? Path);
+    internal sealed record Entry(string Xml, bool Owned, bool Enabled, string? Path, bool CurrentTrigger);
 
     internal Entry? Read() => WithFolder<Entry?>(folder =>
     {
@@ -63,8 +63,9 @@ internal sealed class HostStartupRegistration
                 (user == _sid || string.Equals(user, _account, StringComparison.OrdinalIgnoreCase));
             var trigger = definition.Element(Schema + "Triggers")?.Element(Schema + "EventTrigger");
             bool enabled = ((dynamic)registered).Enabled && (bool?)trigger?.Element(Schema + "Enabled") != false;
-            string? path = (string?)definition.Element(Schema + "Actions")?.Element(Schema + "Exec")?.Element(Schema + "Command");
-            return new(xml, owned, enabled, path);
+            var exec = definition.Element(Schema + "Actions")?.Element(Schema + "Exec");
+            string? path = (string?)exec?.Element(Schema + "Command");
+            return new(xml, owned, enabled, path, (string?)exec?.Element(Schema + "Arguments") == Arguments);
         }
         finally { Marshal.ReleaseComObject(registered); }
     });
@@ -88,7 +89,8 @@ internal sealed class HostStartupRegistration
             E("RegistrationInfo", E("Author", "CodexSignal"), E("Description", L.Get("Settings.TaskDescription")),
                 E("URI", @"\" + _taskName), E("Source", Marker)),
             E("Triggers", E("EventTrigger", E("Enabled", true), E("Subscription", subscription.ToString(SaveOptions.DisableFormatting)),
-                E("ValueQueries", E("Value", new XAttribute("name", "HostPid"), DesktopLaunchEvent.PidQuery)))),
+                E("ValueQueries", E("Value", new XAttribute("name", "HostPid"), DesktopLaunchEvent.PidQuery),
+                    E("Value", new XAttribute("name", "LaunchRecord"), DesktopLaunchEvent.RecordQuery)))),
             E("Principals", E("Principal", new XAttribute("id", "CurrentUser"), E("UserId", _sid),
                 E("LogonType", "InteractiveToken"), E("RunLevel", "LeastPrivilege"))),
             E("Settings", E("MultipleInstancesPolicy", "Parallel"), E("DisallowStartIfOnBatteries", false),

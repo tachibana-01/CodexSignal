@@ -18,6 +18,7 @@ internal sealed class DesktopHost : IDisposable
     private const uint Synchronize = 0x00100000;
     private const uint TokenQuery = 0x0008;
     private const uint WaitTimeout = 0x00000102;
+    private const uint SnapshotProcesses = 0x00000002;
     private const uint WindowOwner = 4;
     private static readonly TimeSpan MaximumEventDelay = TimeSpan.FromSeconds(5);
 
@@ -36,18 +37,77 @@ internal sealed class DesktopHost : IDisposable
     internal static DesktopHost? TryOpenWindow(int pid, nint window) =>
         window == 0 ? null : OpenVerified(pid, window, launch: null);
 
-    internal static DesktopHost? FindRunning()
+    internal static DesktopHost? OpenActivation(int pid, long recordId)
     {
-        List<HostWindow> windows = FindWindows();
-        foreach (HostWindow window in windows)
-            if (OpenVerified(window.Id, window.Handle, launch: null) is { } visibleHost) return visibleHost;
+        var launches = ReadLaunches(recordId);
+        if (launches.Count == 0 || launches[0].Id != pid) return null;
+        var launch = launches[0];
+        var started = launch.IsLauncher ? OpenLauncherChild(launch) : OpenVerified(pid, 0, launch);
+        if (started is not null && HasOpenWindow(started.Id)) return started;
 
-        foreach (LaunchEvidence launch in ReadLaunches())
-            if (OpenVerified(launch.Id, knownWindow: 0, launch) is { } recentHost) return recentHost;
+        // Windows can start a short-lived second instance to open an existing Desktop.
+        // Its old main window still identifies the receiving process when hidden in the tray.
+        DesktopHost? existing = null;
+        foreach (var window in FindWindows())
+        {
+            if (OpenVerified(window.Id, window.Handle, launch) is not { } candidate) continue;
+            if (existing is not null)
+            {
+                existing.Dispose();
+                candidate.Dispose();
+                return started;
+            }
+            existing = candidate;
+        }
+        if (existing is null) return started;
+        started?.Dispose();
+        return existing;
+    }
+
+    internal static bool HasOpenWindow(int pid) => FindWindows(openOnly: true).Any(window => window.Id == pid);
+
+    internal static DesktopHost? FindOpen()
+    {
+        foreach (HostWindow window in FindWindows(openOnly: true))
+            if (OpenVerified(window.Id, window.Handle, launch: null) is { } visibleHost) return visibleHost;
         return null;
     }
 
     public void Dispose() => Exited.Dispose();
+
+    private static DesktopHost? OpenLauncherChild(LaunchEvidence launch)
+    {
+        using var launcher = OpenProcess(ProcessQueryLimitedInformation | Synchronize, false, launch.Id);
+        if (!launcher.IsInvalid && WaitForSingleObject(launcher, 0) == WaitTimeout)
+        {
+            if (ReadProcessString(GetPackageFullName, launcher) != launch.Package ||
+                !IsSameUserAndSession(launcher) ||
+                !GetProcessTimes(launcher, out var created, out _, out _, out _) ||
+                !launch.IsNear(DateTimeOffset.FromFileTime(created.Ticks))) return null;
+            // The short-lived command launcher creates the desktop process before exiting.
+            // Wait for that completion signal only if it is still running.
+            if (WaitForSingleObject(launcher, (uint)MaximumEventDelay.TotalMilliseconds) != 0) return null;
+        }
+
+        DesktopHost? match = null;
+        using var snapshot = CreateToolhelp32Snapshot(SnapshotProcesses, 0);
+        if (snapshot.IsInvalid) return null;
+        var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf<ProcessEntry>() };
+        for (bool more = Process32FirstW(snapshot, ref entry); more; more = Process32NextW(snapshot, ref entry))
+        {
+            if (entry.ParentId != launch.Id || entry.Id is 0 or > int.MaxValue || !IsDesktopEntry(entry.Executable)) continue;
+            var candidate = OpenVerified((int)entry.Id, 0, launch);
+            if (candidate is null) continue;
+            if (match is not null)
+            {
+                match.Dispose();
+                candidate.Dispose();
+                return null;
+            }
+            match = candidate;
+        }
+        return match;
+    }
 
     private static DesktopHost? OpenVerified(int id, nint knownWindow, LaunchEvidence? launch)
     {
@@ -64,7 +124,9 @@ internal sealed class DesktopHost : IDisposable
                 !GetProcessTimes(process, out var nativeStart, out _, out _, out _)) return null;
 
             DateTimeOffset started = DateTimeOffset.FromFileTime(nativeStart.Ticks);
-            bool proven = knownWindow != 0 ? ReadWindowProcess(knownWindow, new StringBuilder(64)) == id :
+            bool proven = knownWindow != 0 ? ReadWindowProcess(knownWindow, new StringBuilder(64)) == id &&
+                (launch is not { } activation || activation.Package == package && started <= activation.Recorded) :
+                launch is { IsLauncher: true } launcher ? launcher.Package == package && launcher.IsNear(started) :
                 launch is { } exact ? exact.Matches(id, package, executable, started) :
                 ReadLaunches().Any(item => item.Matches(id, package, executable, started)) ||
                     FindWindows().Any(window => window.Id == id);
@@ -125,7 +187,7 @@ internal sealed class DesktopHost : IDisposable
         }
     }
 
-    private static List<HostWindow> FindWindows()
+    private static List<HostWindow> FindWindows(bool openOnly = false)
     {
         var windows = new List<HostWindow>();
         var seen = new HashSet<int>();
@@ -133,6 +195,8 @@ internal sealed class DesktopHost : IDisposable
         Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out uint foreground);
         bool foundDesktop = Native.EnumWindows((hwnd, _) =>
         {
+            // Minimized windows retain WS_VISIBLE. Tray-hidden and destroyed windows do not.
+            if (openOnly && !Native.IsWindowVisible(hwnd)) return true;
             if (ReadWindowProcess(hwnd, className) is int pid && seen.Add(pid))
             {
                 var window = new HostWindow(hwnd, pid);
@@ -153,14 +217,18 @@ internal sealed class DesktopHost : IDisposable
         return Native.GetWindowThreadProcessId(hwnd, out uint pid) != 0 && pid is > 0 and <= int.MaxValue ? (int)pid : null;
     }
 
-    private static List<LaunchEvidence> ReadLaunches()
+    private static List<LaunchEvidence> ReadLaunches(long? recordId = null)
     {
         var result = new List<LaunchEvidence>();
         try
         {
-            var query = new EventLogQuery(DesktopLaunchEvent.Channel, PathType.LogName, DesktopLaunchEvent.HostQuery) { ReverseDirection = true };
+            string filter = recordId is long exact
+                ? FormattableString.Invariant($"*[System[Provider[@Name='Microsoft-Windows-AppModel-Runtime'] and EventID=201 and EventRecordID={exact}]]")
+                : DesktopLaunchEvent.HostQuery;
+            var query = new EventLogQuery(DesktopLaunchEvent.Channel, PathType.LogName, filter) { ReverseDirection = true };
             using var reader = new EventLogReader(query);
-            for (int count = 0; count < LaunchLookback; count++)
+            int limit = recordId.HasValue ? 1 : LaunchLookback;
+            for (int count = 0; count < limit; count++)
             {
                 using EventRecord? record = reader.ReadEvent(TimeSpan.Zero);
                 if (record is null) break;
@@ -174,7 +242,8 @@ internal sealed class DesktopHost : IDisposable
                 string? Field(string name) => data.FirstOrDefault(value => (string?)value.Attribute("Name") == name)?.Value;
                 if (!int.TryParse(Field("ProcessID"), NumberStyles.None, CultureInfo.InvariantCulture, out int pid) || pid <= 0 ||
                     Field("ApplicationName") != DesktopLaunchEvent.ApplicationId || Field("PackageName") is not { Length: > 0 } package ||
-                    Path.GetFileName(Field("ImageName")) is not { Length: > 0 } image || !IsDesktopEntry(image)) continue;
+                    Path.GetFileName(Field("ImageName")) is not { Length: > 0 } image ||
+                    !(IsDesktopEntry(image) || image.Equals("cmd.exe", StringComparison.OrdinalIgnoreCase))) continue;
                 result.Add(new(pid, package, image, new DateTimeOffset(timestamp)));
             }
         }
@@ -194,12 +263,28 @@ internal sealed class DesktopHost : IDisposable
 
     private readonly record struct LaunchEvidence(int Id, string Package, string Executable, DateTimeOffset Recorded)
     {
+        internal bool IsLauncher => Executable.Equals("cmd.exe", StringComparison.OrdinalIgnoreCase);
+        internal bool IsNear(DateTimeOffset created) => (created - Recorded).Duration() <= MaximumEventDelay;
         internal bool Matches(int id, string package, string executable, DateTimeOffset created) =>
             Id == id && Package == package && string.Equals(Executable, executable, StringComparison.OrdinalIgnoreCase) &&
             Recorded >= created && Recorded - created <= MaximumEventDelay;
     }
 
     private readonly record struct HostWindow(nint Handle, int Id);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry
+    {
+        internal uint Size;
+        private uint _usage;
+        internal uint Id;
+        private nuint _heapId;
+        private uint _moduleId, _threads;
+        internal uint ParentId;
+        private int _priority;
+        private uint _flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] internal string Executable;
+    }
 
     private sealed class ProcessExitHandle : WaitHandle
     {
@@ -217,6 +302,11 @@ internal sealed class DesktopHost : IDisposable
 
     [DllImport("kernel32.dll")] private static extern SafeWaitHandle OpenProcess(uint access, bool inherit, int id);
     [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(SafeWaitHandle handle, uint milliseconds);
+    [DllImport("kernel32.dll")] private static extern SafeWaitHandle CreateToolhelp32Snapshot(uint flags, uint processId);
+    [DllImport("kernel32.dll", ExactSpelling = true)] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32FirstW(SafeWaitHandle snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", ExactSpelling = true)] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32NextW(SafeWaitHandle snapshot, ref ProcessEntry entry);
     [DllImport("kernel32.dll")] private static extern bool GetProcessTimes(SafeWaitHandle process, out FileTime created,
         out FileTime exited, out FileTime kernel, out FileTime user);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]

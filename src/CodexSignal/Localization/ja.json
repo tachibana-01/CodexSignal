@@ -94,7 +94,7 @@
   "Settings.SourceAuto": "自動で切り替え",
   "Settings.SourcePinned": "手動で固定",
   "Settings.StartFromExe": "CodexSignal.exe をダブルクリックして起動してから、この設定を有効にしてください。",
-  "Settings.StartHint": "ChatGPT Desktop が完全に終了すると、CodexSignal も終了します。CodexSignal をダブルクリックして手動で起動することもできます。",
+  "Settings.StartHint": "ChatGPT Desktop の最後のウィンドウを閉じると、CodexSignal は一時停止し、ウィンドウを開くと再開します。一時停止中は、CodexSignal をダブルクリックすると設定が開きます。",
   "Settings.StartWithHost": "ChatGPT Desktop と同時に起動",
   "Settings.StartupChanged": "以前のスタートアップ項目は別のアプリによって変更されています。",
   "Settings.StartupRollback": "設定を保存できず、元のスタートアップ設定も完全には復元できませんでした。",

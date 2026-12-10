@@ -68,7 +68,8 @@ internal sealed class PreferencesStore
         bool externallyDisabled = before is { Owned: true, Enabled: false };
         bool effective = desired && !externallyDisabled;
         string? exe = effective ? _startup.Executable() : null;
-        bool repair = effective && (before is null || !string.Equals(before.Path, exe, StringComparison.OrdinalIgnoreCase));
+        bool repair = effective && (before is not { CurrentTrigger: true } ||
+            !string.Equals(before.Path, exe, StringComparison.OrdinalIgnoreCase));
         bool remove = !desired && before is { Owned: true, Enabled: true };
         if (repair || remove || legacy is not null)
             Commit(settings with { StartWithHost = effective }, before, repair ? _startup.Definition(exe!) : null,

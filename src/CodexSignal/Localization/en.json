@@ -94,7 +94,7 @@
   "Settings.SourceAuto": "Follow active chat",
   "Settings.SourcePinned": "Pin a chat",
   "Settings.StartFromExe": "Start CodexSignal by double-clicking CodexSignal.exe before enabling this option.",
-  "Settings.StartHint": "CodexSignal exits when ChatGPT Desktop quits completely. You can also double-click CodexSignal to start it manually.",
+  "Settings.StartHint": "CodexSignal pauses when the last ChatGPT Desktop window closes and resumes when a window opens. Double-click CodexSignal to open settings while paused.",
   "Settings.StartWithHost": "Start with ChatGPT Desktop",
   "Settings.StartupChanged": "Another app changed the previous startup entry.",
   "Settings.StartupRollback": "Settings could not be saved and the original startup settings could not be fully restored.",
