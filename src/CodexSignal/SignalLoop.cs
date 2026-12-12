@@ -32,7 +32,11 @@ internal sealed class SignalLoop : IDisposable
     private ComposerTarget? _placement;
     private bool _canWatchSelection;
     private StripState _state;
-    private bool _geometryPending, _dataPending, _disposed;
+    private bool _geometryPending, _disposed;
+    private CancellationTokenSource? _pendingRead;
+    // Accessed only by the serialized data worker. A new geometry sample forces a
+    // fresh peer inventory, even when the selected document has not changed.
+    private WindowSelectionScope? _peerScope;
     private long? _uncertainSince;
     private string? _partialReadReason;
     private long _nextGeometry, _nextData, _placementGeneration, _selectionGeneration, _geometryStartedAt;
@@ -47,7 +51,7 @@ internal sealed class SignalLoop : IDisposable
     {
         _windows = new ComposerWindowTracker(_worker);
         string sessions = Path.Combine(codexHome, "sessions");
-        _data = new SessionData(new RolloutMonitor(sessions), new AttachedUsage(sessions));
+        _data = new SessionData(sessions);
         _selection = new DesktopSelection(codexHome);
         _diagnostics = diagnostics;
         _preferences = preferences;
@@ -56,7 +60,13 @@ internal sealed class SignalLoop : IDisposable
         _timer.Tick += OnTick;
     }
 
-    internal void Start() => _timer.IsEnabled = _preferences.Enabled;
+    internal void Start()
+    {
+        if (!_preferences.Enabled) return;
+        _timer.Start();
+        // The first host can attach before Application.Run installs the WPF context.
+        _dispatcher.InvokeAsync(() => { if (_timer.IsEnabled) OnTick(this, EventArgs.Empty); });
+    }
 
     internal void ApplySettings(ProductSettings updated)
     {
@@ -89,6 +99,7 @@ internal sealed class SignalLoop : IDisposable
     public void Dispose()
     {
         _disposed = true;
+        _pendingRead?.Cancel();
         Volatile.Write(ref _observed, null);
         _windows.InvalidateSearch();
         _timer.Stop();
@@ -146,13 +157,18 @@ internal sealed class SignalLoop : IDisposable
             _nextGeometry = now + (active ? RecoveryMilliseconds : 800);
             _ = UpdateGeometry(current);
         }
-        if (_placement is { } target && target.Window == current && !_dataPending && now >= _nextData &&
+        RefreshIfDue(current, now);
+        if (_placement is not null) ReportVisible();
+    }
+
+    private void RefreshIfDue(WindowStamp current, long now)
+    {
+        if (_placement is { } target && target.Window == current && _pendingRead is null && now >= _nextData &&
             _verifiedViewGeneration == Volatile.Read(ref _selectionGeneration))
         {
-            _nextData = now + (active ? 350 : 1000);
+            _nextData = now + (_hadFocus ? 350 : 1000);
             _ = UpdateData(target);
         }
-        if (_placement is not null) ReportVisible();
     }
 
     private async Task UpdateGeometry(WindowStamp current)
@@ -164,13 +180,16 @@ internal sealed class SignalLoop : IDisposable
         long viewGeneration = Volatile.Read(ref _selectionGeneration);
         ComposerTarget? accepted = _placement;
         ComposerTarget? previous = accepted?.Window == current ? accepted : null;
+        var discovery = _windows.TakeDiscovery(current);
         var painted = _overlay.PaintedBounds;
         try
         {
             var sample = await _worker.Read(() =>
             {
                 Volatile.Write(ref _geometryStartedAt, Environment.TickCount64);
-                ComposerProbe probe = ComposerLocator.Read(current);
+                ComposerProbe probe = discovery is not null && ComposerLocator.StillMatchesDiscovery(discovery) &&
+                    Environment.TickCount64 - discovery.SampledAt < RecoveryMilliseconds
+                    ? new(discovery, null) : ComposerLocator.Read(current);
                 bool local = previous is not null && probe.Incomplete;
                 long measuredRevision = revision;
                 if (local)
@@ -227,6 +246,7 @@ internal sealed class SignalLoop : IDisposable
                 _acceptedGeometryRevision == Volatile.Read(ref _geometryRevision))
                 _nextGeometry = sample.measuredAt + (_hadFocus ? 1800 : 3000);
             Present();
+            RefreshIfDue(current, Environment.TickCount64);
         }
         catch (Exception error) when (IsLocalFailure(error))
         {
@@ -268,7 +288,8 @@ internal sealed class SignalLoop : IDisposable
 
     private async Task UpdateData(ComposerTarget target)
     {
-        _dataPending = true;
+        using var read = new CancellationTokenSource();
+        _pendingRead = read;
         long generation = Volatile.Read(ref _selectionGeneration);
         Guid? pinned = _pinned;
         Guid? previouslyConfirmed = _displayedGeneration == generation && _state.Mode == BindingMode.Automatic
@@ -276,7 +297,8 @@ internal sealed class SignalLoop : IDisposable
         bool canWatchSelection = _canWatchSelection;
         try
         {
-            var (result, evidence) = await Task.Run(() => ReadData(target, pinned, canWatchSelection, generation, previouslyConfirmed));
+            var (result, evidence) = await Task.Run(() => ReadData(target, pinned, canWatchSelection, generation,
+                previouslyConfirmed, read.Token), read.Token);
             if (!CanApplyData(target, generation)) return;
             bool displayChanged = _state != result;
             _state = result;
@@ -284,6 +306,7 @@ internal sealed class SignalLoop : IDisposable
             _displayedGeneration = generation;
             if (displayChanged) Present();
         }
+        catch (OperationCanceledException) when (read.IsCancellationRequested) { }
         catch (Exception error) when (IsLocalFailure(error))
         {
             if (CanApplyData(target, generation))
@@ -297,38 +320,43 @@ internal sealed class SignalLoop : IDisposable
                 Record($"statistics=retry reason={error.GetType().Name}");
             }
         }
-        finally { _dataPending = false; }
+        finally { _pendingRead = null; }
     }
 
     private (StripState State, string Evidence) ReadData(ComposerTarget target, Guid? pinned, bool canWatchSelection,
-        long generation, Guid? previouslyConfirmed)
+        long generation, Guid? previouslyConfirmed, CancellationToken cancellationToken)
     {
         if (_cacheGeneration != generation)
         {
             _data.Read(null);
+            _peerScope = null;
             _cacheGeneration = generation;
             previouslyConfirmed = null;
         }
         if (pinned is Guid fixedId)
         {
-            var fixedSnapshot = _data.Read(fixedId);
+            var fixedSnapshot = _data.Read(fixedId, cancellationToken);
             return (new StripState(BindingMode.Pinned, fixedId, fixedSnapshot, false, _data.IsRetained), "Pinned");
         }
         if (!canWatchSelection) return Unidentified("TitleWatchUnavailable");
 
         // Collect already-attributed usage first. Only fresh window and route evidence below can
         // authorize displaying it. This puts the normal verification after potentially slow disk I/O.
-        var snapshot = previouslyConfirmed is Guid priorId ? _data.Read(priorId) : null;
-        var scope = ComposerLocator.ReadSelectionScope(target);
+        var snapshot = previouslyConfirmed is Guid priorId ? _data.Read(priorId, cancellationToken) : null;
+        cancellationToken.ThrowIfCancellationRequested();
+        var scope = ComposerLocator.ReadSelectionScope(target, _peerScope, cancellationToken);
+        _peerScope = scope;
+        cancellationToken.ThrowIfCancellationRequested();
         if (!scope.Verified) return Unidentified("WindowScopeUnverified");
         var selected = Resolve();
         if (selected.SessionId is null && !selected.IsConfirmedBlank) return Unidentified(_selection.LastReason);
         if (selected.IsConfirmedBlank || selected.SessionId != previouslyConfirmed)
         {
-            snapshot = _data.Read(selected.SessionId);
+            snapshot = _data.Read(selected.SessionId, cancellationToken);
             if (selected.SessionId.HasValue)
             {
                 // A cold first read can span a navigation, renderer replacement, or peer closure.
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!ComposerLocator.StillShowsSelectionScope(target, scope)) return Unidentified("WindowScopeChanged");
                 if (Resolve() != selected) return Unidentified("OwnerChangedDuringRead");
             }
@@ -379,6 +407,7 @@ internal sealed class SignalLoop : IDisposable
         {
             if (_pinned is null && generation > _displayedGeneration)
             {
+                _pendingRead?.Cancel();
                 _state = Waiting(null);
                 _selectionEvidence = "TitleChanged";
                 Present();
@@ -410,6 +439,7 @@ internal sealed class SignalLoop : IDisposable
 
     private long ClearSelection()
     {
+        _pendingRead?.Cancel();
         long generation = Interlocked.Increment(ref _selectionGeneration);
         _state = Waiting(_pinned);
         _selectionEvidence = "AwaitingView";

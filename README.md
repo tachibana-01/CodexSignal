@@ -4,7 +4,9 @@ CodexSignal is a Windows companion for Codex Desktop. It adds a compact status b
 
 ## Download
 
-On Windows x64, download the ZIP, select **Extract All**, and double-click CodexSignal.exe in the extracted folder. Keep the files together. The .NET runtime is included. [Latest release](https://github.com/tachibana-01/CodexSignal/releases/latest)
+[Download v1.0.2 for Windows x64](https://github.com/tachibana-01/CodexSignal/releases/download/v1.0.2/CodexSignal-v1.0.2-win-x64.zip) · [SHA-256](https://github.com/tachibana-01/CodexSignal/releases/download/v1.0.2/CodexSignal-v1.0.2-win-x64.zip.sha256) · [Release notes](https://github.com/tachibana-01/CodexSignal/releases/tag/v1.0.2)
+
+If upgrading, exit the previous copy from the CodexSignal tray menu first. Select **Extract All** on the ZIP and double-click **CodexSignal.exe** in the extracted folder. Keep the files together. The .NET runtime is included.
 
 ## Use CodexSignal
 

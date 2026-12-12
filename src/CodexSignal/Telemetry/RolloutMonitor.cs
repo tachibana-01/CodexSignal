@@ -24,6 +24,7 @@ internal sealed class RolloutMonitor(string sessionsRoot)
     private readonly HashSet<string> _completedIds = new(StringComparer.Ordinal);
     private Guid _sessionId;
     private (uint Volume, uint High, uint Low)? _identity;
+    private long _lastWrite;
     private (RolloutRevision Revision, bool Verified)? _packed;
     private long _offset;
     private bool _discardPartial;
@@ -49,8 +50,9 @@ internal sealed class RolloutMonitor(string sessionsRoot)
             id != Guid.Empty;
     }
 
-    public TokenSnapshot? Read(Guid sessionId)
+    public TokenSnapshot? Read(Guid sessionId, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         FoundVerifiedRollout = false;
         if (sessionId != _sessionId)
         {
@@ -70,7 +72,7 @@ internal sealed class RolloutMonitor(string sessionsRoot)
             if (!CompressedRollout.IsCompressed(source))
             {
                 if (_packed.HasValue) Reset();
-                return ReadVerifiedStream(source, revision, revision.Length);
+                return ReadVerifiedStream(source, revision, revision.Length, cancellationToken);
             }
 
             if (_packed is { } cached && cached.Revision == revision)
@@ -81,8 +83,8 @@ internal sealed class RolloutMonitor(string sessionsRoot)
             Reset();
             try
             {
-                using var expanded = CompressedRollout.Unpack(source);
-                ReadVerifiedStream(expanded, revision, expanded.Length);
+                using var expanded = CompressedRollout.Unpack(source, cancellationToken);
+                ReadVerifiedStream(expanded, revision, expanded.Length, cancellationToken);
             }
             catch (InvalidDataException)
             {
@@ -93,6 +95,12 @@ internal sealed class RolloutMonitor(string sessionsRoot)
             _packed = (revision, FoundVerifiedRollout);
             return _published;
         }
+        catch (OperationCanceledException)
+        {
+            // An interrupted replay has not committed a matching checkpoint.
+            Reset();
+            throw;
+        }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or NotSupportedException)
         {
             Reset();
@@ -100,7 +108,7 @@ internal sealed class RolloutMonitor(string sessionsRoot)
         }
     }
 
-    private TokenSnapshot? ReadVerifiedStream(FileStream stream, RolloutRevision revision, long length)
+    private TokenSnapshot? ReadVerifiedStream(FileStream stream, RolloutRevision revision, long length, CancellationToken cancellationToken)
     {
         if (!HasMatchingHeader(stream, length, _sessionId, out bool forked))
         {
@@ -109,16 +117,17 @@ internal sealed class RolloutMonitor(string sessionsRoot)
         }
 
         bool scanned = false;
-        if (_identity != revision.File || !CheckpointMatches(stream, length))
+        if (_identity != revision.File || (length == _offset && _lastWrite != revision.Written) ||
+            !CheckpointMatches(stream, length))
         {
             Reset();
             _identity = revision.File;
             _turnAccounting.Reset(forked);
             var completedNewestFirst = new List<TurnCompletion>();
             var coldTurns = new TurnAccounting.ColdScan(forked);
-            long committed = ReadLatestCompleteRecords(stream, length, completedNewestFirst, coldTurns);
+            long committed = ReadLatestCompleteRecords(stream, length, completedNewestFirst, coldTurns, cancellationToken);
             _offset = coldTurns.ReplayFrom(committed);
-            if (_offset < committed) ReadAppendedBytes(stream, committed, accountingOnly: true);
+            if (_offset < committed) ReadAppendedBytes(stream, committed, cancellationToken, accountingOnly: true);
             _turnAccounting.RestoreSessionBaseline(_coldSessionRecord);
             for (int i = completedNewestFirst.Count - 1; i >= 0; i--)
                 RememberCompletion(completedNewestFirst[i]);
@@ -128,12 +137,13 @@ internal sealed class RolloutMonitor(string sessionsRoot)
 
         if (length > _offset)
         {
-            ReadAppendedBytes(stream, length);
+            ReadAppendedBytes(stream, length, cancellationToken);
             SaveCheckpoint(stream);
             scanned = true;
         }
 
         if (scanned) PublishObservations();
+        _lastWrite = revision.Written;
         FoundVerifiedRollout = true;
         return _published;
     }
@@ -212,7 +222,7 @@ internal sealed class RolloutMonitor(string sessionsRoot)
     // Reverse tail search adapted from CodexTokenOverlay Program.cs:713–773. A first LF establishes a committed boundary.
     // Search blocks at byte boundaries so split UTF-8 characters and records are never parsed as standalone lines.
     private long ReadLatestCompleteRecords(FileStream stream, long length, List<TurnCompletion> completedNewestFirst,
-        TurnAccounting.ColdScan coldTurns)
+        TurnAccounting.ColdScan coldTurns, CancellationToken cancellationToken)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(BlockBytes);
         try
@@ -221,6 +231,7 @@ internal sealed class RolloutMonitor(string sessionsRoot)
             long right = length;
             for (long end = length; end > 0; )
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 long start = Math.Max(0, end - BlockBytes);
                 int count = (int)(end - start);
                 stream.Position = start;
@@ -282,7 +293,7 @@ internal sealed class RolloutMonitor(string sessionsRoot)
         }
     }
 
-    private void ReadAppendedBytes(FileStream stream, long length, bool accountingOnly = false)
+    private void ReadAppendedBytes(FileStream stream, long length, CancellationToken cancellationToken, bool accountingOnly = false)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(BlockBytes);
         try
@@ -290,6 +301,7 @@ internal sealed class RolloutMonitor(string sessionsRoot)
             stream.Position = _offset;
             while (_offset < length)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int count = (int)Math.Min(BlockBytes, length - _offset);
                 stream.ReadExactly(buffer.AsSpan(0, count));
                 int start = 0;

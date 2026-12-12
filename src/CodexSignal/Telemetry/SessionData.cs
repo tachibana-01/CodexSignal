@@ -1,15 +1,20 @@
 namespace CodexSignal.Telemetry;
 
 // Binding and reads are serialized by the caller. A snapshot can survive a failed refresh only for its confirmed ID.
-internal sealed class SessionData(RolloutMonitor monitor, AttachedUsage? attachedUsage = null)
+internal sealed class SessionData(string sessionsRoot, bool includeAttached = true)
 {
+    // Reuse parsing work for the two most recently visited threads. A cursor never
+    // authorizes display: every visit reopens the indexed file and checks its ledger.
+    private sealed record Cursor(Guid Id, RolloutMonitor Monitor, AttachedUsage? Children);
+    private Cursor? _active, _previous;
     private Guid? _currentId;
     private TokenSnapshot? _lastValid;
 
     public bool IsRetained { get; private set; }
 
-    public TokenSnapshot? Read(Guid? id)
+    public TokenSnapshot? Read(Guid? id, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (id == Guid.Empty) id = null;
         if (_currentId != id)
         {
@@ -17,14 +22,27 @@ internal sealed class SessionData(RolloutMonitor monitor, AttachedUsage? attache
             _lastValid = null;
         }
 
-        var fresh = id is Guid confirmed ? monitor.Read(confirmed) : null;
-        if (fresh is not null && id is Guid root && attachedUsage is not null)
+        if (id is not Guid root)
         {
-            var linked = attachedUsage.Read(root, fresh.CurrentTurn?.RootId, fresh.PreviousTurn?.RootId);
+            IsRetained = false;
+            return null;
+        }
+        if (_active?.Id != root)
+        {
+            var next = _previous?.Id == root ? _previous :
+                new Cursor(root, new RolloutMonitor(sessionsRoot), includeAttached ? new AttachedUsage(sessionsRoot) : null);
+            _previous = _active;
+            _active = next;
+        }
+
+        var fresh = _active.Monitor.Read(root, cancellationToken);
+        if (fresh is not null && _active.Children is { } attachedUsage)
+        {
+            var linked = attachedUsage.Read(root, fresh.CurrentTurn?.RootId, fresh.PreviousTurn?.RootId, cancellationToken);
             fresh = Combine(fresh, linked);
         }
         // A verified replacement may simply contain no usable telemetry yet.
-        if (id is not null && monitor.FoundVerifiedRollout) _lastValid = fresh;
+        if (_active.Monitor.FoundVerifiedRollout) _lastValid = fresh;
         IsRetained = fresh is null && _lastValid is not null;
         return _lastValid;
     }

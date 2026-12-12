@@ -8,6 +8,7 @@ namespace CodexSignal.Windows;
 internal sealed class ComposerWindowTracker(ComposerWorker worker)
 {
     private WindowStamp? _followed;
+    private ComposerTarget? _discovered;
     private nint _foreground;
     private long _revision, _nextSearch;
     private bool _searching;
@@ -36,7 +37,17 @@ internal sealed class ComposerWindowTracker(ComposerWorker worker)
     internal void InvalidateSearch()
     {
         _revision++;
+        _discovered = null;
         _nextSearch = 0;
+    }
+
+    // Discovery has already scanned the entire window. Hand that measurement to the
+    // first placement only, never to a later resize, focus change or periodic audit.
+    internal ComposerTarget? TakeDiscovery(WindowStamp owner)
+    {
+        var target = _discovered;
+        _discovered = null;
+        return target?.Window == owner ? target : null;
     }
 
     internal void LeaveChatOnlyWindow(WindowStamp window)
@@ -53,7 +64,11 @@ internal sealed class ComposerWindowTracker(ComposerWorker worker)
         {
             var (candidate, retry) = await worker.Read(() => FindComposer(foreground, followed));
             if (revision != _revision || foreground != Native.GetForegroundWindow()) return;
-            if (candidate is not null && candidate.IsCurrent()) _followed = candidate;
+            if (candidate is not null && candidate.Window.IsCurrent())
+            {
+                _followed = candidate.Window;
+                _discovered = candidate;
+            }
             _nextSearch = retry ? Environment.TickCount64 + 2000 : long.MaxValue;
         }
         catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or
@@ -64,7 +79,7 @@ internal sealed class ComposerWindowTracker(ComposerWorker worker)
         finally { _searching = false; }
     }
 
-    private static (WindowStamp? Candidate, bool Retry) FindComposer(nint foreground, WindowStamp? followed)
+    private static (ComposerTarget? Candidate, bool Retry) FindComposer(nint foreground, WindowStamp? followed)
     {
         if (followed is not null)
         {
@@ -72,13 +87,13 @@ internal sealed class ComposerWindowTracker(ComposerWorker worker)
             // A ChatGPT-only window can change to Work without changing HWND, so revisit that case.
             var active = WindowStamp.ForWindow(foreground);
             if (active is null || !DesktopWindowDiscovery.IsHostWindow(active)) return (null, false);
-            return (ComposerLocator.Read(active).Target?.Window, true);
+            return (ComposerLocator.Read(active).Target, true);
         }
         foreach (var window in DesktopWindowDiscovery.Find().OrderByDescending(window => window.Handle == foreground))
         {
             var target = ComposerLocator.Read(window).Target;
             if (target is not null && (window.Handle == foreground || target.GapExposed))
-                return (window, true);
+                return (target, true);
         }
         return (null, true);
     }

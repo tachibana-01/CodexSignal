@@ -71,6 +71,7 @@ internal readonly record struct ComposerProbe(ComposerTarget? Target, string? Re
 internal sealed record WindowSelectionScope(bool Verified, int ChatGptWindows, IReadOnlyList<string> OtherWorkTitles)
 {
     internal static readonly WindowSelectionScope Unknown = new(false, 0, []);
+    internal ComposerTarget? Sample { get; init; }
     internal Func<bool>? RecheckPeers { get; init; }
 }
 internal enum PeerRole { Unresolved, ChatGpt, RequiresWorkComposer }
@@ -96,12 +97,14 @@ internal static partial class ComposerLocator
         "Switch mode, current mode: Work", "Switch modes, current mode: Work"];
     private static readonly Condition PeerMode = new OrCondition(ButtonLabels(ChatGptLabels), ButtonLabels(WorkLabels));
     private static readonly Condition PermissionControl = ButtonLabels(PermissionLabels);
-    private static readonly Condition ConsumerModelControl = ButtonLabels(["选择 ChatGPT 模型", "選取 ChatGPT 模型",
-        "ChatGPT モデルを選択", "Select ChatGPT model", "Choose ChatGPT model"]);
+    private static readonly string[] ConsumerModelLabels = ["选择 ChatGPT 模型", "選取 ChatGPT 模型",
+        "ChatGPT モデルを選択", "Select ChatGPT model", "Choose ChatGPT model"];
+    private static readonly Condition ConsumerModelControl = ButtonLabels(ConsumerModelLabels);
     private static readonly Condition WebDocument = new AndCondition(
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
         new PropertyCondition(AutomationElement.AutomationIdProperty, "RootWebArea"));
     private static readonly Condition PeerMarkers = new OrCondition(WebDocument, PeerMode, PermissionControl);
+    private static readonly Condition PeerControls = new OrCondition(PeerMarkers, ConsumerModelControl);
     private static readonly Condition Editor = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit);
     private static readonly TreeWalker NativeAncestor = new(new NotCondition(new PropertyCondition(AutomationElement.NativeWindowHandleProperty, 0)));
     private static readonly ControlType[] ObstructingTypes =
@@ -109,9 +112,10 @@ internal static partial class ComposerLocator
         ControlType.Button, ControlType.ComboBox, ControlType.Edit, ControlType.Hyperlink, ControlType.CheckBox,
         ControlType.Menu, ControlType.MenuItem, ControlType.ToolTip, ControlType.RadioButton, ControlType.Slider, ControlType.TabItem
     ];
-    private static readonly Condition GeometryElements = new OrCondition(ObstructingTypes
-        .Concat([ControlType.Image, ControlType.Text, ControlType.Document])
-        .Select(type => (Condition)new PropertyCondition(AutomationElement.ControlTypeProperty, type)).ToArray());
+    private static readonly Condition GeometryElements = new AndCondition(
+        new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+        new OrCondition(ObstructingTypes.Concat([ControlType.Image, ControlType.Text, ControlType.Document])
+            .Select(type => (Condition)new PropertyCondition(AutomationElement.ControlTypeProperty, type)).ToArray()));
     private static readonly Condition Button = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button);
     private static readonly ControlType[] NearObstructingTypes = ObstructingTypes.Concat(
         [ControlType.Image, ControlType.List, ControlType.ListItem, ControlType.TreeItem, ControlType.DataItem, ControlType.ToolBar]).ToArray();
@@ -393,13 +397,25 @@ internal static partial class ComposerLocator
         }
     }
 
-    internal static WindowSelectionScope ReadSelectionScope(ComposerTarget target)
+    internal static bool StillMatchesDiscovery(ComposerTarget target)
+    {
+        try { return StillShowsChat(target) && !target.Permission.HasMoved() && !target.ModelPicker.HasMoved(); }
+        catch (Exception error) when (IsProviderError(error)) { return false; }
+    }
+
+    internal static WindowSelectionScope ReadSelectionScope(ComposerTarget target, WindowSelectionScope? previous = null,
+        CancellationToken cancellationToken = default)
     {
         try
         {
             if (!target.Window.IsCurrent()) return WindowSelectionScope.Unknown;
-            var scope = ReadPeerScope(target.Window);
-            return target.Window.IsCurrent() ? scope : WindowSelectionScope.Unknown;
+            if (previous is { Verified: true, RecheckPeers: { } recheck } && ReferenceEquals(previous.Sample, target))
+            {
+                try { if (recheck() && target.Window.IsCurrent()) return previous; }
+                catch (Exception error) when (IsProviderError(error)) { /* Reacquire replaced elements below. */ }
+            }
+            var scope = ReadPeerScope(target.Window, cancellationToken);
+            return scope.Verified && target.Window.IsCurrent() ? scope with { Sample = target } : WindowSelectionScope.Unknown;
         }
         catch (Exception error) when (IsProviderError(error))
         {
@@ -421,9 +437,7 @@ internal static partial class ComposerLocator
                 return false;
             // Match the live document's native ancestor, even when another window of the
             // same Desktop process is active or both documents happen to share a title.
-            var ancestor = new TreeWalker(new PropertyCondition(AutomationElement.NativeWindowHandleProperty,
-                unchecked((int)(long)target.Window.Handle))).Normalize(document);
-            if (ancestor is null || ancestor.Current.NativeWindowHandle != unchecked((int)(long)target.Window.Handle)) return false;
+            if (!BelongsTo(document, target.Window.Handle)) return false;
             var view = document.Current;
             return !view.IsOffscreen && view.Name == target.WindowTitle;
         }
@@ -431,6 +445,13 @@ internal static partial class ComposerLocator
         {
             return false;
         }
+    }
+
+    private static bool BelongsTo(AutomationElement document, nint window)
+    {
+        var ancestor = new TreeWalker(new PropertyCondition(AutomationElement.NativeWindowHandleProperty,
+            unchecked((int)(long)window))).Normalize(document);
+        return ancestor?.Current.NativeWindowHandle == unchecked((int)(long)window);
     }
 
     private static ComposerAnchors? FindComposer(AutomationElement[] visible, double scale, out string veto, out bool competingComposers)
@@ -535,7 +556,7 @@ internal static partial class ComposerLocator
             }, 0) ? peers : null;
     }
 
-    internal static WindowSelectionScope ReadPeerScope(WindowStamp stamp)
+    internal static WindowSelectionScope ReadPeerScope(WindowStamp stamp, CancellationToken cancellationToken = default)
     {
         var windows = FindPeers(stamp);
         if (windows is null) return WindowSelectionScope.Unknown;
@@ -545,16 +566,19 @@ internal static partial class ComposerLocator
         var transients = new List<(nint Window, AutomationElement Root)>();
         foreach (nint hwnd in windows)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var root = AutomationElement.FromHandle(hwnd);
             bool named = Native.GetWindowTextLength(hwnd) != 0;
-            var markers = ReadPeerMarkers(root);
+            var markers = ReadPeerMarkers(root, PeerControls);
             if (named && markers.Length == 0)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 // A background renderer may initially expose only the native shell.
                 var cache = new CacheRequest { TreeFilter = Condition.TrueCondition };
                 cache.Add(AutomationElement.ControlTypeProperty);
                 using (cache.Activate()) _ = root.FindAll(TreeScope.Descendants, Condition.TrueCondition);
-                markers = ReadPeerMarkers(root);
+                cancellationToken.ThrowIfCancellationRequested();
+                markers = ReadPeerMarkers(root, PeerControls);
             }
             if (!named && markers.Length == 0)
             {
@@ -562,7 +586,8 @@ internal static partial class ComposerLocator
                 continue;
             }
             var documents = markers.Where(element => element.Cached.ControlType == ControlType.Document).ToArray();
-            var buttons = markers.Where(element => element.Cached.ControlType == ControlType.Button).ToArray();
+            var buttons = markers.Where(element => element.Cached.ControlType == ControlType.Button &&
+                !ConsumerModelLabels.Contains(element.Cached.Name, StringComparer.OrdinalIgnoreCase)).ToArray();
             var role = ClassifyPeer(documents.Length, buttons.Select(button => button.Cached.Name).ToArray());
             if (role == PeerRole.Unresolved) return WindowSelectionScope.Unknown;
             var document = documents[0];
@@ -570,7 +595,9 @@ internal static partial class ComposerLocator
             if (role == PeerRole.ChatGpt)
             {
                 chatWindows++;
-                views.Add(new(root, document, title, buttons[0], null));
+                var picker = markers.FirstOrDefault(element => element.Cached.ControlType == ControlType.Button &&
+                    ConsumerModelLabels.Contains(element.Cached.Name, StringComparer.OrdinalIgnoreCase));
+                views.Add(new(hwnd, root, document, title, buttons[0], picker, null));
                 continue;
             }
 
@@ -578,11 +605,11 @@ internal static partial class ComposerLocator
             // Prove the peer's own editor, permission and model belong to one composer in this exact document.
             var permission = buttons.Single(button => PermissionLabels.Contains(button.Cached.Name, StringComparer.OrdinalIgnoreCase));
             if (string.IsNullOrWhiteSpace(title) || title is "ChatGPT" or "Codex" ||
-                ReadPeerComposer(document, hwnd) is not { } composer || !permission.Equals(composer.Permission.Element) ||
+                ReadPeerComposer(document, permission, hwnd) is not { } composer || !permission.Equals(composer.Permission.Element) ||
                 document.Current.Name != title)
                 return WindowSelectionScope.Unknown;
             titles.Add(title);
-            views.Add(new(root, document, title, null, composer));
+            views.Add(new(hwnd, root, document, title, null, null, composer));
         }
         if (FindPeers(stamp) is not { } end || !windows.SetEquals(end)) return WindowSelectionScope.Unknown;
         return new(true, chatWindows, titles)
@@ -602,38 +629,49 @@ internal static partial class ComposerLocator
             ? PeerRole.ChatGpt : PeerRole.Unresolved;
     }
 
-    private sealed record PeerView(AutomationElement Root, AutomationElement Document, string Title,
-        AutomationElement? ChatMode, ComposerAnchors? Work);
+    private sealed record PeerView(nint Window, AutomationElement Root, AutomationElement Document, string Title,
+        AutomationElement? ChatMode, AutomationElement? ConsumerPicker, ComposerAnchors? Work);
 
     private static bool StillShowsPeer(PeerView peer)
     {
-        if (peer.Document.Current.Name != peer.Title) return false;
+        if (peer.Document.Current.Name != peer.Title || !BelongsTo(peer.Document, peer.Window)) return false;
         if (peer.Work is { } work)
             return !work.Editor.Current.IsOffscreen && !work.Permission.Element.Current.IsOffscreen &&
                 PermissionLabels.Contains(work.Permission.Element.Current.Name, StringComparer.OrdinalIgnoreCase) &&
                 !work.ModelPicker.Element.Current.IsOffscreen && ModelName().IsMatch(work.ModelPicker.Element.Current.Name);
-        // The mode label can remain ChatGPT as a Work composer mounts in this same HWND.
-        return peer.ChatMode is { } mode && ChatGptLabels.Contains(mode.Current.Name, StringComparer.OrdinalIgnoreCase) &&
-            peer.Root.FindFirst(TreeScope.Descendants, PermissionControl) is null;
+        // Mode alone can remain ChatGPT on a Work surface. Check its actual consumer
+        // picker while mounted. Older renderers need the full permission search.
+        if (peer.ChatMode is not { } mode || !ChatGptLabels.Contains(mode.Current.Name, StringComparer.OrdinalIgnoreCase))
+            return false;
+        if (peer.ConsumerPicker is { } picker && !picker.Current.IsOffscreen &&
+            ConsumerModelLabels.Contains(picker.Current.Name, StringComparer.OrdinalIgnoreCase) &&
+            TreeWalker.RawViewWalker.GetParent(picker) is { } composer &&
+            new TreeWalker(WebDocument).Normalize(composer)?.Equals(peer.Document) == true)
+            return composer.FindFirst(TreeScope.Children, PermissionControl) is null;
+        return peer.Root.FindFirst(TreeScope.Descendants, PermissionControl) is null;
     }
 
-    private static AutomationElement[] ReadPeerMarkers(AutomationElement root)
+    private static AutomationElement[] ReadPeerMarkers(AutomationElement root, Condition? controls = null)
     {
         var cache = new CacheRequest { TreeFilter = Condition.TrueCondition };
         cache.Add(AutomationElement.ControlTypeProperty);
         cache.Add(AutomationElement.NameProperty);
-        using (cache.Activate()) return root.FindAll(TreeScope.Descendants, PeerMarkers).Cast<AutomationElement>().ToArray();
+        using (cache.Activate()) return root.FindAll(TreeScope.Descendants, controls ?? PeerMarkers).Cast<AutomationElement>().ToArray();
     }
 
-    private static ComposerAnchors? ReadPeerComposer(AutomationElement document, nint hwnd)
+    private static ComposerAnchors? ReadPeerComposer(AutomationElement document, AutomationElement permission, nint hwnd)
     {
+        // The full inventory found exactly one permission control. FindComposer requires
+        // that control and the editor to share a parent, so no other subtree qualifies.
+        var composer = TreeWalker.RawViewWalker.GetParent(permission);
+        if (composer is null || new TreeWalker(WebDocument).Normalize(composer)?.Equals(document) != true) return null;
         var cache = new CacheRequest { TreeFilter = Condition.TrueCondition };
         cache.Add(AutomationElement.ClassNameProperty);
         cache.Add(AutomationElement.ControlTypeProperty);
         cache.Add(AutomationElement.IsOffscreenProperty);
         cache.Add(AutomationElement.BoundingRectangleProperty);
         AutomationElementCollection editors;
-        using (cache.Activate()) editors = document.FindAll(TreeScope.Descendants, Editor);
+        using (cache.Activate()) editors = composer.FindAll(TreeScope.Children, Editor);
         var visible = editors.Cast<AutomationElement>().Where(element => !element.Cached.IsOffscreen).ToArray();
         return FindComposer(visible, Native.GetDpiForWindow(hwnd) / 96.0, out _, out _);
     }

@@ -155,18 +155,18 @@ internal sealed class ComposerOverlay(Func<nint>? foregroundWindow = null) : IDi
         string text = field < _layout.Parts.Length ? _layout.Parts[field].Tooltip : StripLayout.DisclosureTooltip(_preferences.Scope);
         if (field != _hoveredField)
         {
-            ResetHover();
             _hoveredField = field;
             Drawing?.Highlight(field);
-            _hoverSince = Environment.TickCount64;
+            if (_tip is null) _hoverSince = Environment.TickCount64;
         }
-        if (text != _hoverText)
+        // Delay the initial hint only. Sliding across fields and live counters
+        // should update the existing non-activating window without a blank frame.
+        if (_preferences.ShowTooltips && text != _hoverText &&
+            (_tip is not null || Environment.TickCount64 - _hoverSince >= 500))
         {
-            DisposeSurface(ref _tip);
             _hoverText = text;
-        }
-        if (_preferences.ShowTooltips && _tip is null && Environment.TickCount64 - _hoverSince >= 500)
             ShowTooltip(text);
+        }
     }
 
     internal void Hide()
@@ -424,11 +424,19 @@ internal sealed class ComposerOverlay(Func<nint>? foregroundWindow = null) : IDi
 
     private void ShowTooltipContent(string description)
     {
-        if (_target is null || !HasInput || HostPointerIssue(_target) is not null) return;
+        if (_target is null || !HasInput || HostPointerIssue(_target) is not null)
+        {
+            ResetHover();
+            return;
+        }
         var content = StatisticsCard.Tooltip(description, _colors);
         content.Measure(new Size(320, double.PositiveInfinity));
-        if (!TryPlacePopup(content, content.DesiredSize.Width, out Int32Rect bounds)) return;
-        _tip = Surface("CodexSignal tooltip", _target.Window.Handle, passThrough: true);
+        if (!TryPlacePopup(content, content.DesiredSize.Width, out Int32Rect bounds))
+        {
+            ResetHover();
+            return;
+        }
+        _tip ??= Surface("CodexSignal tooltip", _target.Window.Handle, passThrough: true, initialBounds: bounds);
         _tip.RootVisual = content;
         if (!Native.Place(_tip.Handle, _hit?.Handle ?? _visual!.Handle, bounds)) ResetHover();
     }

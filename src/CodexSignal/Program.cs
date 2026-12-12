@@ -19,7 +19,7 @@ internal static class Program
         if (args.Length == 1 && args[0] is "--help" or "-h")
         {
             L.Apply(store.ReadLanguage());
-            ShowNotice("CodexSignal 1.0.1", L.Get("App.Help") + "\n\n" +
+            ShowNotice("CodexSignal 1.0.2", L.Get("App.Help") + "\n\n" +
                 "CodexSignal [--diagnose] [--pin codex://threads/<uuid>]", Forms.TaskDialogIcon.None);
             return 0;
         }
@@ -103,7 +103,7 @@ internal static class Program
                 app.Dispatcher.BeginInvoke(OpenSettings);
                 return true;
             });
-            diagnostics.Write($"application=start version=1.0.1 launch={(verified is null ? "manual" : "host")}");
+            diagnostics.Write($"application=start version=1.0.2 launch={(verified is null ? "manual" : "host")}");
             try
             {
                 if (!lifetime.TryAttach(verified))

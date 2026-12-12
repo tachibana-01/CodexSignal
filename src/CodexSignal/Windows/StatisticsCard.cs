@@ -12,6 +12,10 @@ internal sealed class StatisticsCard : Border
     private const string Missing = "—";
     private const string AnnotationSeparator = " · ";
     private static readonly FontFamily CardFont = new("Segoe UI");
+    // Only views visited in this opening, for one immutable snapshot and model.
+    private readonly Dictionary<DetailScope, StackPanel> _views = [];
+    private StripState? _state;
+    private string? _model;
 
     internal ScrollViewer Scroll { get; }
     internal OverlayColors Palette { get; }
@@ -45,9 +49,24 @@ internal sealed class StatisticsCard : Border
 
     internal void ShowScope(StripState state, string currentModel, DetailScope scope)
     {
-        OverlayColors colors = Palette;
-        var body = new StackPanel { Margin = new Thickness(14, 12, 14, 13) };
+        if (_state != state || _model != currentModel)
+        {
+            _views.Clear();
+            _state = state;
+            _model = currentModel;
+        }
+        if (!_views.TryGetValue(scope, out var body))
+        {
+            body = new StackPanel { Margin = new Thickness(14, 12, 14, 13) };
+            Populate(body, state, currentModel, scope);
+            _views.Add(scope, body);
+        }
         Scroll.Content = body;
+    }
+
+    private void Populate(StackPanel body, StripState state, string currentModel, DetailScope scope)
+    {
+        OverlayColors colors = Palette;
         bool blank = state.IsConfirmedBlank;
         TokenSnapshot? snapshot = state.DisplaySnapshot;
         string status = state.Mode switch

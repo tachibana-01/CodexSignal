@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO;
 using System.Text.Json;
+using ZstdSharp;
 
 namespace CodexSignal.Telemetry;
 
@@ -18,11 +19,13 @@ internal sealed class AttachedUsage(string sessionsRoot)
     private AttachedUsageResult? _last;
     private (string?, string?) _lastScopes;
 
-    internal AttachedUsageResult Read(Guid sessionId, string? currentTurnId, string? previousTurnId)
+    internal AttachedUsageResult Read(Guid sessionId, string? currentTurnId, string? previousTurnId,
+        CancellationToken cancellationToken = default)
     {
         int count = 0;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (_root != sessionId)
             {
                 _ledgers.Clear();
@@ -35,6 +38,7 @@ internal sealed class AttachedUsage(string sessionsRoot)
             if (_ledgers.Keys.Except(children.Keys).Any()) return Unavailable(count);
             foreach (var (id, edge) in children)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!_ledgers.TryGetValue(id, out var ledger) || ledger.Edge != edge)
                 {
                     ledger = new Ledger(edge);
@@ -42,9 +46,10 @@ internal sealed class AttachedUsage(string sessionsRoot)
                     _last = null;
                 }
                 using var stream = _store.Open(edge.Path);
-                if (ledger.Refresh(stream, sessionId)) _last = null;
+                if (ledger.Refresh(stream, sessionId, cancellationToken)) _last = null;
                 if (!ledger.Valid) return Unavailable(count);
             }
+            cancellationToken.ThrowIfCancellationRequested();
             if (_last is not null && _lastScopes == (currentTurnId, previousTurnId)) return _last;
             TokenUsageBreakdown session = Zero, current = Zero, previous = Zero;
             var responseIds = new HashSet<string>(StringComparer.Ordinal);
@@ -52,6 +57,7 @@ internal sealed class AttachedUsage(string sessionsRoot)
             {
                 foreach (var (response, receipt) in ledger.Receipts)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (!responseIds.Add(response)) return Unavailable(count);
                     session = Sum(session, receipt.Raw);
                     if (receipt.RootTurn == currentTurnId) current = Sum(current, receipt.Raw);
@@ -89,6 +95,11 @@ internal sealed class AttachedUsage(string sessionsRoot)
     private sealed class Ledger(Edge edge)
     {
         private const int LineLimit = 1024 * 1024;
+        private const int BlockBytes = 64 * 1024;
+        private const int PrefixBytes = 256;
+        // A child scan has no temporary file or disk-space limit. Reject pathological expansions
+        // above 16 GiB per child rather than accepting a partial contribution.
+        private const long MaxExpandedBytes = 16L * 1024 * 1024 * 1024;
         internal Edge Edge { get; } = edge;
         internal Dictionary<string, Receipt> Receipts { get; } = new(StringComparer.Ordinal);
         internal bool Valid => _header && !_broken && (Receipts.Count > 0 || !_legacyUsageSeen);
@@ -99,88 +110,102 @@ internal sealed class AttachedUsage(string sessionsRoot)
         private long _lastWrite;
         private RolloutRevision? _packed;
         private readonly byte[] _checkpoint = new byte[128];
-        private readonly MemoryStream _line = new();
+        private byte[] _partial = [];
         private TokenUsageBreakdown _sum = Zero;
 
-        internal bool Refresh(FileStream source, Guid root)
+        internal bool Refresh(FileStream source, Guid root, CancellationToken cancellationToken)
         {
             var revision = RolloutRevision.Read(source);
-            if (!CompressedRollout.IsCompressed(source))
+            if (CompressedRollout.IsCompressed(source))
             {
-                if (_packed.HasValue) _file = default;
-                _packed = null;
-                return ReadEntries(source, root, revision, revision.Length);
+                if (_packed == revision) return false;
+                Reset();
+                try
+                {
+                    // Child receipts are read strictly in order. Drain and validate the entire
+                    // frame before committing a revision, even when a receipt was seen early.
+                    using var decoder = new DecompressionStream(source, bufferSize: BlockBytes,
+                        checkEndOfStream: true, leaveOpen: true);
+                    Scan(decoder, root, null, cancellationToken);
+                }
+                catch (Exception error) when (error is ZstdException or InvalidDataException or EndOfStreamException)
+                {
+                    _broken = true;
+                    Receipts.Clear();
+                }
+                if (RolloutRevision.Read(source) != revision) throw new IOException();
+                _packed = revision;
+                return true;
             }
-            if (_packed == revision) return false;
-            _file = default;
-            _packed = null;
-            try
-            {
-                using var expanded = CompressedRollout.Unpack(source);
-                ReadEntries(expanded, root, revision, expanded.Length);
-            }
-            catch (InvalidDataException)
-            {
-                _broken = true;
-                Receipts.Clear();
-            }
-            if (RolloutRevision.Read(source) != revision) throw new IOException();
-            _packed = revision;
-            return true;
-        }
 
-        private bool ReadEntries(FileStream stream, Guid root, RolloutRevision revision, long length)
-        {
-            bool reset = revision.File != _file || length < _offset || (length == _offset && revision.Written != _lastWrite) ||
-                !MatchesCheckpoint(stream);
-            if (reset)
-            {
-                _header = _broken = _oversize = _legacyUsageSeen = false;
-                _offset = 0;
-                _line.SetLength(0);
-                _sum = Zero;
-                Receipts.Clear();
-            }
+            bool reset = _packed.HasValue || revision.File != _file || revision.Length < _offset ||
+                (revision.Length == _offset && revision.Written != _lastWrite) || !MatchesCheckpoint(source);
+            if (reset) Reset();
+            if (_offset == revision.Length) return reset;
+            int before = Receipts.Count;
+            // A cancellation or failed read must never commit a partially advanced cursor.
+            _file = default;
+            source.Position = _offset;
+            Scan(source, root, revision.Length, cancellationToken);
+            int checkpoint = (int)Math.Min(_offset, _checkpoint.Length);
+            source.Position = _offset - checkpoint;
+            source.ReadExactly(_checkpoint.AsSpan(0, checkpoint));
             _file = revision.File;
             _lastWrite = revision.Written;
-            if (_offset == length) return reset;
-            int before = Receipts.Count;
-            byte[] bytes = ArrayPool<byte>.Shared.Rent(65536);
+            return reset || before != Receipts.Count;
+        }
+
+        private void Reset()
+        {
+            _file = default;
+            _packed = null;
+            _header = _broken = _oversize = _legacyUsageSeen = false;
+            _offset = 0;
+            _partial = [];
+            _sum = Zero;
+            Receipts.Clear();
+        }
+
+        private void Scan(Stream stream, Guid root, long? end, CancellationToken cancellationToken)
+        {
+            // Keep only an unfinished ordinary record between refreshes. A large model input
+            // should not leave a megabyte-scale MemoryStream behind for every child thread.
+            byte[] bytes = ArrayPool<byte>.Shared.Rent(LineLimit + BlockBytes);
             try
             {
-                stream.Position = _offset;
-                while (_offset < length)
+                int pending = _partial.Length;
+                _partial.CopyTo(bytes, 0);
+                while (end is null || _offset < end)
                 {
-                    int count = (int)Math.Min(bytes.Length, length - _offset);
-                    stream.ReadExactly(bytes, 0, count);
-                    int start = 0;
-                    while (start < count)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int limit = end is long length ? (int)Math.Min(BlockBytes, length - _offset) : BlockBytes;
+                    int count = stream.Read(bytes, pending, limit);
+                    if (count == 0)
                     {
-                        int lf = Array.IndexOf(bytes, (byte)'\n', start, count - start);
-                        int end = lf < 0 ? count : lf;
-                        int keep = Math.Min(end - start, LineLimit - (int)_line.Length);
-                        if (keep > 0) _line.Write(bytes, start, keep);
-                        _oversize |= keep < end - start;
-                        if (lf < 0) break;
-                        ParseLine(root);
-                        _line.SetLength(0);
-                        _oversize = false;
-                        start = lf + 1;
+                        if (end.HasValue) throw new EndOfStreamException();
+                        break;
                     }
                     _offset += count;
+                    if (end is null && _offset > MaxExpandedBytes) throw new InvalidDataException();
+                    int start = 0, search = pending;
+                    int total = pending + count;
+                    int lf;
+                    while ((lf = Array.IndexOf(bytes, (byte)'\n', search, total - search)) >= 0)
+                    {
+                        ParseLine(root, bytes.AsMemory(start, lf - start));
+                        _oversize = false;
+                        start = search = lf + 1;
+                    }
+                    pending = total - start;
+                    // Keep the prefix used to distinguish unrelated oversized items from
+                    // oversized receipts. Reject the latter only once the LF commits them.
+                    _oversize |= pending > LineLimit;
+                    if (_oversize) pending = PrefixBytes;
+                    if (start != 0) bytes.AsSpan(start, pending).CopyTo(bytes);
                 }
-                int checkpoint = (int)Math.Min(_offset, _checkpoint.Length);
-                stream.Position = _offset - checkpoint;
-                stream.ReadExactly(_checkpoint.AsSpan(0, checkpoint));
-            }
-            catch
-            {
-                // Incomplete reads must restart from the verified header on the next pass.
-                _file = default;
-                throw;
+                _partial = end.HasValue ? bytes.AsSpan(0, pending).ToArray() : [];
             }
             finally { ArrayPool<byte>.Shared.Return(bytes); }
-            return reset || before != Receipts.Count;
         }
 
         private bool MatchesCheckpoint(FileStream stream)
@@ -193,14 +218,13 @@ internal sealed class AttachedUsage(string sessionsRoot)
             return bytes[..count].SequenceEqual(_checkpoint.AsSpan(0, count));
         }
 
-        private void ParseLine(Guid root)
+        private void ParseLine(Guid root, ReadOnlyMemory<byte> data)
         {
             if (_broken) return;
-            var data = _line.GetBuffer().AsMemory(0, (int)_line.Length);
-            var prefix = data.Span[..Math.Min(256, data.Length)];
+            var prefix = data.Span[..Math.Min(PrefixBytes, data.Length)];
             if (_header && prefix.IndexOf("\"token_usage_record\""u8) < 0 &&
                 (Receipts.Count > 0 || prefix.IndexOf("\"token_count\""u8) < 0)) return;
-            if (_oversize) { _broken = true; return; }
+            if (_oversize || data.Length > LineLimit) { _broken = true; return; }
             try
             {
                 using var json = JsonDocument.Parse(data);

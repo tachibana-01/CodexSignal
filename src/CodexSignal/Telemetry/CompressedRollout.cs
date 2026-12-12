@@ -15,7 +15,7 @@ internal static class CompressedRollout
     internal static bool IsCompressed(FileStream source) => IsCompressedPath(source.Name);
 
     // The caller owns the original file and disposes this seekable snapshot after parsing it.
-    internal static FileStream Unpack(FileStream source)
+    internal static FileStream Unpack(FileStream source, CancellationToken cancellationToken = default)
     {
         source.Position = 0;
         string directory = Path.GetTempPath();
@@ -36,6 +36,7 @@ internal static class CompressedRollout
                 int count;
                 while ((count = decoder.Read(buffer, 0, BlockBytes)) != 0)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if ((ulong)data.Position + (uint)count > available - FreeSpaceReserve)
                         throw new IOException("The expanded rollout does not fit in the temporary location.");
                     data.Write(buffer, 0, count);
